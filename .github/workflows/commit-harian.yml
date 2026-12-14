@@ -1,0 +1,40 @@
+# Taruh file ini di tiap repo: .github/workflows/commit-harian.yml
+# Tidak butuh secret: pakai token bawaan GitHub Actions (GITHUB_TOKEN).
+name: Commit harian
+
+on:
+  schedule:
+    - cron: '0 18 * * *'   # 01:00 WIB
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  push:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tambah log harian
+        run: |
+          set -e
+          STAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          if [ -f HARIAN.md ]; then
+            echo "- $STAMP — commit otomatis harian" >> HARIAN.md
+          else
+            printf '# Log commit harian\n\n- %s — commit otomatis harian\n' "$STAMP" > HARIAN.md
+          fi
+
+      - name: Commit & push
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add HARIAN.md
+          if git diff --cached --quiet; then
+            echo "tidak ada perubahan"; exit 0
+          fi
+          git commit -m "harian: $(date -u +%Y-%m-%d)"
+          git push
