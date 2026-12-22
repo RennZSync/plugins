@@ -1,5 +1,13 @@
+import axios from 'axios'
+import ffmpeg from '@ffmpeg-installer/ffmpeg'
+import ytmp3 from '../../lib/scraper/play.js'
 import { createCallManager, CallStatus } from 'baileys/voip'
+import { attachCallLifecycle, bufferToPcmAudioSource, playAudioOnCall, stopCallAudio, waitForCallActive } from 'baileys/voip-audio'
 
+if (!process.env.FFMPEG_PATH) process.env.FFMPEG_PATH = ffmpeg.path
+
+const WAIT_ACTIVE_MS = 90000
+const MAX_AUDIO_BYTES = 40 * 1024 * 1024
 const sessions = global.radiocallSessions || (global.radiocallSessions = new Map())
 const autoJoin = global.radiocallAutoJoin || (global.radiocallAutoJoin = new Set())
 const logs = global.radiocallLog || (global.radiocallLog = [])
@@ -7,6 +15,37 @@ const logs = global.radiocallLog || (global.radiocallLog = [])
 function log(text) {
 	logs.push(`${new Date().toISOString()} ${text}`)
 	if (logs.length > 50) logs.shift()
+}
+
+async function audioFromQuery(query) {
+	const result = await ytmp3(query)
+	const url = result?.download?.downloadUrl
+	if (!url) throw new Error('Scraper tidak mengembalikan link unduhan.')
+	const res = await axios.get(url, {
+		responseType: 'arraybuffer',
+		timeout: 90000,
+		maxContentLength: MAX_AUDIO_BYTES,
+		headers: { 'user-agent': 'Mozilla/5.0' }
+	})
+	const title = result.download.title || result.video?.title || query
+	return bufferToPcmAudioSource(Buffer.from(res.data), 'audio/mpeg', title)
+}
+
+async function play(m, session, query) {
+	await m.reply(`Mencari "${query}"...`)
+	const source = await audioFromQuery(query)
+	session.source = source
+	await m.reply(`Audio siap: ${source.label}\nMenunggu voice chat aktif, join dari banner ya sayang`)
+	await waitForCallActive(session.call, WAIT_ACTIVE_MS)
+	try { stopCallAudio(session.call) } catch {}
+	playAudioOnCall(session.call, source, err => {
+		log(`audio berhenti ${err?.message || err}`)
+		m.reply(`Audio berhenti: ${err?.message || err}`).catch(() => {})
+	})
+	session.source = null
+	session.title = source.label
+	log(`play ${m.chat} ${source.label}`)
+	return m.reply(`📻 Memutar di voice chat: ${source.label}`)
 }
 
 function getManager(conn) {
@@ -35,17 +74,21 @@ function getManager(conn) {
 }
 
 function track(group, call) {
-	if (!group || !call) return
-	sessions.set(group, { call, at: Date.now() })
+	if (!group || !call) return sessions.get(group)
+	attachCallLifecycle(call)
+	const session = { call, at: Date.now(), source: null, title: '' }
+	sessions.set(group, session)
 	call.on('stateChange', (_, to) => {
 		log(`state ${group} ${to.status}`)
 		if (to.status === CallStatus.Ended && sessions.get(group)?.call === call) sessions.delete(group)
 	})
+	return session
 }
 
 let handler = async (m, { conn, text, usedPrefix, command }) => {
 	if (!m.isGroup) return m.reply('❌ Radiocall cuma bisa di grup sayang')
-	const sub = (text || '').trim().toLowerCase()
+	const query = (text || '').trim()
+	const sub = query.toLowerCase()
 	const calls = getManager(conn)
 	if (sub === 'log') {
 		const lib = globalThis.__baileysVoipVoiceChatLog || []
@@ -56,7 +99,11 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
 		autoJoin.delete(m.chat)
 		const session = sessions.get(m.chat)
 		sessions.delete(m.chat)
-		if (session?.call) await session.call.hangup().catch(() => {})
+		if (session?.call) {
+			try { stopCallAudio(session.call) } catch {}
+			await session.call.hangup().catch(() => {})
+		}
+		if (session?.source?.cleanup) await session.source.cleanup().catch(() => {})
 		log(`stop ${m.chat}`)
 		return m.reply(session ? '📻 Radiocall dimatikan sayang' : '📻 Auto-join radiocall dimatikan sayang')
 	}
@@ -65,14 +112,24 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
 		log(`auto-join on ${m.chat}`)
 		return m.reply('📻 Auto-join radiocall ON sayang, mulai voice chat swipe terus ping bot dari dalam ya')
 	}
-	if (sessions.has(m.chat)) return m.reply(`📻 Radiocall lagi jalan sayang, matiin pakai ${usedPrefix}${command} stop`)
+	const existing = sessions.get(m.chat)
+	if (existing && !query) return m.reply(`📻 Radiocall lagi jalan sayang${existing.title ? `: ${existing.title}` : ''}, ganti lagu pakai ${usedPrefix}${command} <judul>, matiin pakai ${usedPrefix}${command} stop`)
+	if (existing && query) {
+		try {
+			return await play(m, existing, query)
+		} catch (err) {
+			log(`play gagal ${err?.message || err}`)
+			return m.reply(`❌ Radiocall gagal: ${err?.message || err}\nCek ${usedPrefix}${command} log`)
+		}
+	}
 	autoJoin.add(m.chat)
 	const target = m.mentionedJid?.[0] || m.sender
 	try {
 		const call = await calls.startVoiceChat([target], { group: m.chat })
-		track(m.chat, call)
+		const session = track(m.chat, call)
 		log(`start ${m.chat} target=${target} callId=${call.id}`)
-		return m.reply('📻 Voice chat dimulai sayang, join dari banner voice chat di grup ya')
+		if (!query) return m.reply('📻 Voice chat dimulai sayang, join dari banner voice chat di grup ya')
+		return await play(m, session, query)
 	} catch (err) {
 		log(`start gagal ${err?.message || err}`)
 		return m.reply(`❌ Radiocall gagal: ${err?.message || err}\nCek ${usedPrefix}${command} log`)
@@ -83,7 +140,7 @@ handler.all = async function () {
 	try { getManager(this) } catch {}
 }
 
-handler.help = ['radiocall', 'radiocall join', 'radiocall stop', 'radiocall log']
+handler.help = ['radiocall <judul>', 'radiocall join', 'radiocall stop', 'radiocall log']
 handler.tags = ['owner']
 handler.command = /^(radiocall|voicechat|vc)$/i
 handler.owner = true
