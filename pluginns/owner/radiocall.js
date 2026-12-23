@@ -92,7 +92,7 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
 	const calls = getManager(conn)
 	if (sub === 'log') {
 		const lib = globalThis.__baileysVoipVoiceChatLog || []
-		const tail = lib.slice(-8).map(e => `${e.event}${e.dialer ? ` dialer=${e.dialer}` : ''}${e.lightweight ? ` lightweight=${e.lightweight}` : ''}`)
+		const tail = lib.slice(-8).map(e => `${e.event}${e.mode ? ` mode=${e.mode}` : ''}${e.size ? ` size=${e.size}` : ''}${e.dialer ? ` dialer=${e.dialer}` : ''}${e.lightweight ? ` lightweight=${e.lightweight}` : ''}${e.error ? ` error=${e.error}` : ''}${e.attrs ? ` attrs=${JSON.stringify(e.attrs).slice(0, 200)}` : ''}${e.kids?.length ? ` kids=${JSON.stringify(e.kids).slice(0, 200)}` : ''}`)
 		return m.reply(['📻 *RADIOCALL LOG*', ...logs.slice(-15), ...tail].join('\n') || 'Log kosong')
 	}
 	if (sub === 'stop' || sub === 'off') {
