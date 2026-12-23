@@ -31,9 +31,9 @@ async function audioFromQuery(query) {
 	return bufferToPcmAudioSource(Buffer.from(res.data), 'audio/mpeg', title)
 }
 
-async function play(m, session, query) {
-	await m.reply(`Mencari "${query}"...`)
-	const source = await audioFromQuery(query)
+async function play(m, session, query, prepared) {
+	if (!prepared) await m.reply(`Mencari "${query}"...`)
+	const source = prepared || await audioFromQuery(query)
 	session.source = source
 	await m.reply(`Audio siap: ${source.label}\nMenunggu voice chat aktif, join dari banner ya sayang`)
 	await waitForCallActive(session.call, WAIT_ACTIVE_MS)
@@ -79,7 +79,7 @@ function track(group, call) {
 	const session = { call, at: Date.now(), source: null, title: '' }
 	sessions.set(group, session)
 	call.on('stateChange', (_, to) => {
-		log(`state ${group} ${to.status}`)
+		log(`state ${group} ${to.status}${to.endReason ? ` endReason=${JSON.stringify(to.endReason)}` : ''}`)
 		if (to.status === CallStatus.Ended && sessions.get(group)?.call === call) sessions.delete(group)
 	})
 	return session
@@ -92,7 +92,7 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
 	const calls = getManager(conn)
 	if (sub === 'log') {
 		const lib = globalThis.__baileysVoipVoiceChatLog || []
-		const tail = lib.slice(-8).map(e => `${e.event}${e.mode ? ` mode=${e.mode}` : ''}${e.size ? ` size=${e.size}` : ''}${e.dialer ? ` dialer=${e.dialer}` : ''}${e.lightweight ? ` lightweight=${e.lightweight}` : ''}${e.error ? ` error=${e.error}` : ''}${e.attrs ? ` attrs=${JSON.stringify(e.attrs).slice(0, 200)}` : ''}${e.kids?.length ? ` kids=${JSON.stringify(e.kids).slice(0, 200)}` : ''}`)
+		const tail = lib.slice(-8).map(e => `${e.event}${e.mode ? ` mode=${e.mode}` : ''}${e.size ? ` size=${e.size}` : ''}${e.dialer ? ` dialer=${e.dialer}` : ''}${e.lightweight ? ` lightweight=${e.lightweight}` : ''}${e.error ? ` error=${e.error}` : ''}${e.endReason ? ` endReason=${JSON.stringify(e.endReason)}` : ''}${e.attrs ? ` attrs=${JSON.stringify(e.attrs).slice(0, 200)}` : ''}${e.kids?.length ? ` kids=${JSON.stringify(e.kids).slice(0, 200)}` : ''}`)
 		return m.reply(['📻 *RADIOCALL LOG*', ...logs.slice(-15), ...tail].join('\n') || 'Log kosong')
 	}
 	if (sub === 'stop' || sub === 'off') {
@@ -124,13 +124,19 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
 	}
 	autoJoin.add(m.chat)
 	const target = m.mentionedJid?.[0] || m.sender
+	let prepared
 	try {
+		if (query) {
+			await m.reply(`Mencari "${query}"...`)
+			prepared = await audioFromQuery(query)
+		}
 		const call = await calls.startVoiceChat([target], { group: m.chat })
 		const session = track(m.chat, call)
 		log(`start ${m.chat} target=${target} callId=${call.id}`)
 		if (!query) return m.reply('📻 Voice chat dimulai sayang, join dari banner voice chat di grup ya')
-		return await play(m, session, query)
+		return await play(m, session, query, prepared)
 	} catch (err) {
+		if (prepared?.cleanup) await prepared.cleanup().catch(() => {})
 		log(`start gagal ${err?.message || err}`)
 		return m.reply(`❌ Radiocall gagal: ${err?.message || err}\nCek ${usedPrefix}${command} log`)
 	}
