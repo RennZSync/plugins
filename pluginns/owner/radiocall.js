@@ -20,15 +20,20 @@ function log(text) {
 async function audioFromQuery(query) {
 	const result = await ytmp3(query)
 	const url = result?.download?.downloadUrl
-	if (!url) throw new Error('Scraper tidak mengembalikan link unduhan.')
+	if (typeof url !== 'string' || !/^https?:\/\//.test(url)) throw new Error('Scraper tidak mengembalikan link unduhan.')
+	log(`audio ${result.backend || '-'} ${result.video?.title || query}`)
 	const res = await axios.get(url, {
 		responseType: 'arraybuffer',
 		timeout: 90000,
 		maxContentLength: MAX_AUDIO_BYTES,
-		headers: { 'user-agent': 'Mozilla/5.0' }
+		headers: { 'user-agent': 'Mozilla/5.0', ...(result.download.headers || {}) }
 	})
+	const buffer = Buffer.from(res.data || [])
+	const type = String(res.headers?.['content-type'] || '')
+	if (!buffer.length) throw new Error('Link unduhan mengembalikan file kosong.')
+	if (/text\/html|application\/json/.test(type)) throw new Error(`Link unduhan bukan audio (${type}).`)
 	const title = result.download.title || result.video?.title || query
-	return bufferToPcmAudioSource(Buffer.from(res.data), 'audio/mpeg', title)
+	return bufferToPcmAudioSource(buffer, result.download.mime || 'audio/mpeg', title)
 }
 
 async function play(m, session, query, prepared) {
