@@ -53,8 +53,12 @@ function notify(session, text) {
 	return session.conn?.sendMessage(session.group, { text }).catch(() => {})
 }
 
+function loopText(session) {
+	return session.loop === 'queue' ? 'playlist 🔁' : session.loop === 'song' ? 'lagu ini 🔂' : 'mati'
+}
+
 function queueText(session) {
-	const lines = [`📻 *RADIOCALL*`, `▶️ Sekarang: ${session.title || '(belum ada lagu)'}`]
+	const lines = [`📻 *RADIOCALL*`, `▶️ Sekarang: ${session.title || '(belum ada lagu)'}`, `🔁 Loop: ${loopText(session)}`]
 	if (session.queue.length) {
 		lines.push('📋 Antrean:')
 		session.queue.forEach((item, i) => lines.push(`${i + 1}. ${item.prepared?.label || item.query}`))
@@ -64,9 +68,10 @@ function queueText(session) {
 
 function armIdle(session) {
 	clearTimeout(session.idleTimer)
+	if (session.loop && session.loop !== 'off') return
 	if (session.playing || session.queue.length) return
 	session.idleTimer = setTimeout(async () => {
-		if (sessions.get(session.group) !== session || session.playing || session.queue.length) return
+		if (sessions.get(session.group) !== session || session.playing || session.queue.length || (session.loop && session.loop !== 'off')) return
 		sessions.delete(session.group)
 		log(`idle-leave ${session.group}`)
 		await notify(session, '📻 Antrean kosong 15 menit, bot keluar voice chat dulu ya sayang')
@@ -84,6 +89,27 @@ function prefetch(session) {
 		.catch(err => { item.error = err })
 }
 
+function makeItem(query, prepared) {
+	return { query, prepared: prepared || null, preparing: null, error: null }
+}
+
+async function dropLoopItem(session) {
+	const item = session.loopItem
+	session.loopItem = null
+	if (!item) return
+	if (item.preparing) await item.preparing.catch(() => {})
+	if (item.prepared?.cleanup) await item.prepared.cleanup().catch(() => {})
+}
+
+function armLoopSong(session) {
+	if (session.loop !== 'song' || !session.playing || !session.current || session.loopItem) return
+	const item = makeItem(session.current.query)
+	session.loopItem = item
+	item.preparing = audioFromQuery(item.query)
+		.then(source => { item.prepared = source })
+		.catch(err => { item.error = err })
+}
+
 async function playNext(session) {
 	if (session.playing || sessions.get(session.group) !== session) return
 	const item = session.queue.shift()
@@ -93,6 +119,8 @@ async function playNext(session) {
 		return
 	}
 	session.playing = true
+	session.current = item
+	const gen = session.gen
 	clearTimeout(session.idleTimer)
 	try {
 		if (item.preparing) await item.preparing
@@ -107,24 +135,40 @@ async function playNext(session) {
 		try { stopCallAudio(session.call) } catch {}
 		let settled = false
 		const advance = (err) => {
-			if (settled) return
+			if (settled || session.gen !== gen) return
 			settled = true
 			session.playing = false
 			session.source = null
+			session.current = null
 			if (err) {
 				log(`audio berhenti ${err?.message || err}`)
 				notify(session, `Audio berhenti: ${err?.message || err}`)
-			} else log(`selesai ${session.group} ${source.label}`)
+				dropLoopItem(session).catch(() => {})
+			} else {
+				log(`selesai ${session.group} ${source.label}`)
+				if (session.loop === 'song') {
+					const again = session.loopItem && !session.loopItem.error ? session.loopItem : makeItem(item.query)
+					session.loopItem = null
+					session.queue.unshift(again)
+					log(`loop-song ${session.group} ${item.query}`)
+				} else if (session.loop === 'queue') {
+					if (session.queue.length < MAX_QUEUE) session.queue.push(makeItem(item.query))
+					log(`loop-queue ${session.group} ${item.query} antrean=${session.queue.length}`)
+				}
+			}
 			playNext(session)
 		}
 		playAudioOnCall(session.call, source, err => advance(err), () => advance(null))
 		session.title = source.label
+		armLoopSong(session)
 		log(`play ${session.group} ${source.label}`)
 		await notify(session, `📻 Memutar di voice chat: ${source.label}${session.queue.length ? `\n📋 Antrean berikutnya: ${session.queue.length} lagu` : ''}`)
 		prefetch(session)
 	} catch (err) {
 		session.playing = false
 		session.source = null
+		session.current = null
+		dropLoopItem(session).catch(() => {})
 		log(`play gagal ${item.query}: ${err?.message || err}`)
 		await notify(session, `❌ Gagal memutar "${item.query}": ${err?.message || err}${session.queue.length ? '\nLanjut lagu berikutnya sayang' : ''}`)
 		playNext(session)
@@ -133,7 +177,7 @@ async function playNext(session) {
 
 function enqueue(session, query, prepared) {
 	if (session.queue.length >= MAX_QUEUE) return -1
-	session.queue.push({ query, prepared: prepared || null, preparing: null, error: null })
+	session.queue.push(makeItem(query, prepared))
 	const pos = session.queue.length
 	clearTimeout(session.idleTimer)
 	if (session.playing) prefetch(session)
@@ -142,6 +186,7 @@ function enqueue(session, query, prepared) {
 }
 
 async function clearQueue(session) {
+	await dropLoopItem(session)
 	const items = session.queue.splice(0)
 	for (const item of items) {
 		if (item.preparing) await item.preparing.catch(() => {})
@@ -157,12 +202,13 @@ function track(group, call, conn) {
 		return existing
 	}
 	attachCallLifecycle(call)
-	const session = { call, conn, group, at: Date.now(), source: null, title: '', queue: [], playing: false, idleTimer: null }
+	const session = { call, conn, group, at: Date.now(), source: null, title: '', queue: [], playing: false, idleTimer: null, loop: 'off', current: null, loopItem: null, gen: 0 }
 	sessions.set(group, session)
 	call.on('stateChange', (_, to) => {
 		log(`state ${group} ${to.status}${to.endReason ? ` endReason=${JSON.stringify(to.endReason)}` : ''}`)
 		if (to.status === CallStatus.Active) armIdle(session)
 		if (to.status === CallStatus.Ended && sessions.get(group)?.call === call) {
+			session.loop = 'off'
 			sessions.delete(group)
 			clearTimeout(session.idleTimer)
 			clearQueue(session).catch(() => {})
@@ -172,6 +218,7 @@ function track(group, call, conn) {
 }
 
 function drainPending(session, pending) {
+	if (pending.loop) session.loop = pending.loop
 	for (const query of pending.splice(0)) enqueue(session, query)
 }
 
@@ -246,6 +293,8 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
 		const session = sessions.get(m.chat)
 		sessions.delete(m.chat)
 		if (session) {
+			session.loop = 'off'
+			session.gen++
 			clearTimeout(session.idleTimer)
 			await clearQueue(session)
 			try { stopCallAudio(session.call) } catch {}
@@ -256,17 +305,51 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
 	}
 	const existing = sessions.get(m.chat)
 	if (existing) existing.conn = conn
+	let playlistTitles = null
+	if (/^playlist\b/i.test(query)) {
+		playlistTitles = query.replace(/^playlist\b/i, '').split('|').map(t => t.trim()).filter(Boolean).slice(0, MAX_QUEUE)
+		if (!playlistTitles.length) return m.reply(existing ? queueText(existing) : `📻 Playlist-nya gini sayang: ${usedPrefix}${command} playlist judul1 | judul2 | judul3`)
+	}
+	if (/^loop\b/i.test(query)) {
+		if (!existing) return m.reply(`📻 Belum ada radiocall jalan sayang, mulai pakai ${usedPrefix}${command} playlist judul1 | judul2`)
+		const arg = query.replace(/^loop\b/i, '').trim().toLowerCase()
+		if (!arg) existing.loop = existing.loop === 'off' ? 'queue' : 'off'
+		else if (['on', 'queue', 'playlist', 'antrean'].includes(arg)) existing.loop = 'queue'
+		else if (['song', 'lagu', 'satu'].includes(arg)) existing.loop = 'song'
+		else if (['off', 'mati', 'stop'].includes(arg)) existing.loop = 'off'
+		else return m.reply(`📻 Loop-nya pilih sayang: ${usedPrefix}${command} loop on | song | off`)
+		if (existing.loop === 'song') armLoopSong(existing)
+		else await dropLoopItem(existing)
+		if (existing.loop === 'off') armIdle(existing)
+		else clearTimeout(existing.idleTimer)
+		log(`loop ${m.chat} ${existing.loop}`)
+		return m.reply(existing.loop === 'off' ? '🔁 Loop dimatikan sayang' : existing.loop === 'song' ? '🔂 Loop lagu ini nyala sayang, diulang terus sampai kamu skip/stop' : '🔁 Loop playlist nyala sayang, antrean muter terus, tinggal bobok')
+	}
+	if (playlistTitles && existing) {
+		existing.loop = 'queue'
+		await dropLoopItem(existing)
+		clearTimeout(existing.idleTimer)
+		let masuk = 0
+		for (const title of playlistTitles) if (enqueue(existing, title) > 0) masuk++
+		log(`playlist ${m.chat} masuk=${masuk}`)
+		return m.reply(`🔁 Playlist loop nyala sayang, ${masuk} lagu masuk antrean:\n${playlistTitles.slice(0, masuk).map((t, i) => `${i + 1}. ${t}`).join('\n')}\nMuter terus sampai ${usedPrefix}${command} stop, tinggal bobok`)
+	}
 	if (sub === 'queue' || sub === 'list' || sub === 'antrean') {
 		return m.reply(existing ? queueText(existing) : '📻 Belum ada radiocall jalan sayang, mulai pakai radiocall <judul>')
 	}
 	if (sub === 'skip' || sub === 'next') {
 		if (!existing?.playing) return m.reply('📻 Tidak ada lagu yang lagi diputar sayang')
 		const skipped = existing.title
+		const skippedItem = existing.current
+		existing.gen++
 		try { stopCallAudio(existing.call) } catch {}
 		try { startCallSilenceKeepalive(existing.call) } catch {}
 		existing.playing = false
 		existing.source = null
+		existing.current = null
 		existing.title = ''
+		if (existing.loop === 'queue' && skippedItem && existing.queue.length < MAX_QUEUE) existing.queue.push(makeItem(skippedItem.query))
+		if (existing.loop === 'song') await dropLoopItem(existing)
 		log(`skip ${m.chat} ${skipped}`)
 		await m.reply(`⏭️ Skip: ${skipped}${existing.queue.length ? '' : '\nAntrean kosong sayang'}`)
 		playNext(existing)
@@ -274,9 +357,10 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
 	}
 	if (sub === 'clear') {
 		if (!existing) return m.reply('📻 Belum ada radiocall jalan sayang')
+		existing.loop = 'off'
 		await clearQueue(existing)
 		armIdle(existing)
-		return m.reply('📻 Antrean dibersihkan sayang, lagu sekarang tetap jalan')
+		return m.reply('📻 Antrean dibersihkan, loop dimatikan sayang, lagu sekarang tetap jalan')
 	}
 	if (sub === 'join' || sub === 'on') {
 		autoJoin.add(m.chat)
@@ -301,6 +385,12 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
 	}
 	const pendingStart = starting.get(m.chat)
 	if (pendingStart) {
+		if (playlistTitles) {
+			pendingStart.loop = 'queue'
+			for (const title of playlistTitles) pendingStart.push(title)
+			log(`antre-start playlist ${m.chat} ${playlistTitles.length} lagu`)
+			return m.reply(`🔁 Playlist loop masuk antrean sayang, ${playlistTitles.length} lagu:\n${playlistTitles.map((t, i) => `${i + 1}. ${t}`).join('\n')}`)
+		}
 		if (!query) return m.reply('📻 Voice chat lagi disiapkan sayang, tunggu sebentar ya')
 		pendingStart.push(query)
 		log(`antre-start ${m.chat} ${query}`)
@@ -308,6 +398,8 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
 	}
 	autoJoin.add(m.chat)
 	autoJoinOff.delete(m.chat)
+	const extraTitles = playlistTitles ? playlistTitles.slice(1) : []
+	if (playlistTitles) query = playlistTitles[0]
 	const target = m.mentionedJid?.[0] || m.sender
 	let prepared
 	const pending = []
@@ -321,8 +413,12 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
 				armIdle(joined.session)
 				return m.reply(joined.joined ? '📻 Bot masuk voice chat yang sudah jalan sayang, request lagu pakai radiocall <judul>' : '📻 Voice chat dimulai sayang, join dari banner voice chat di grup ya')
 			}
-			await m.reply(`Mencari "${query}"...`)
+			if (playlistTitles) {
+				joined.session.loop = 'queue'
+				await m.reply(`🔁 Playlist loop nyala sayang, ${playlistTitles.length} lagu muter terus, tinggal bobok`)
+			} else await m.reply(`Mencari "${query}"...`)
 			enqueue(joined.session, query)
+			for (const title of extraTitles) enqueue(joined.session, title)
 			drainPending(joined.session, pending)
 			return
 		}
@@ -332,6 +428,7 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
 		}
 		const call = await calls.startVoiceChat([target], { group: m.chat })
 		const session = track(m.chat, call, conn)
+		if (playlistTitles) session.loop = 'queue'
 		log(`start ${m.chat} target=${target} callId=${call.id}`)
 		if (!query) {
 			drainPending(session, pending)
@@ -340,7 +437,9 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
 		}
 		enqueue(session, query, prepared)
 		prepared = null
+		for (const title of extraTitles) enqueue(session, title)
 		drainPending(session, pending)
+		if (playlistTitles) await m.reply(`🔁 Playlist loop nyala sayang, ${playlistTitles.length} lagu muter terus, tinggal bobok`)
 	} catch (err) {
 		if (prepared?.cleanup) await prepared.cleanup().catch(() => {})
 		log(`start gagal ${err?.message || err}`)
@@ -355,7 +454,7 @@ handler.all = async function () {
 	try { getManager(this) } catch {}
 }
 
-handler.help = ['radiocall <judul>', 'radiocall join', 'radiocall queue', 'radiocall skip', 'radiocall clear', 'radiocall stop', 'radiocall log']
+handler.help = ['radiocall <judul>', 'radiocall playlist judul1 | judul2', 'radiocall loop on|song|off', 'radiocall join', 'radiocall queue', 'radiocall skip', 'radiocall clear', 'radiocall stop', 'radiocall log']
 handler.tags = ['owner']
 handler.command = /^(radiocall|voicechat|vc)$/i
 handler.owner = true
