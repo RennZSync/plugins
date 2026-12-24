@@ -72,6 +72,7 @@ function armIdle(session) {
 	if (session.playing || session.queue.length) return
 	session.idleTimer = setTimeout(async () => {
 		if (sessions.get(session.group) !== session || session.playing || session.queue.length || (session.loop && session.loop !== 'off')) return
+		session.manualStop = true
 		sessions.delete(session.group)
 		log(`idle-leave ${session.group}`)
 		await notify(session, '📻 Antrean kosong 15 menit, bot keluar voice chat dulu ya sayang')
@@ -194,7 +195,7 @@ async function clearQueue(session) {
 	}
 }
 
-function track(group, call, conn) {
+function track(group, call, conn, reuse) {
 	if (!group || !call) return sessions.get(group)
 	const existing = sessions.get(group)
 	if (existing?.call === call) {
@@ -202,12 +203,44 @@ function track(group, call, conn) {
 		return existing
 	}
 	attachCallLifecycle(call)
-	const session = { call, conn, group, at: Date.now(), source: null, title: '', queue: [], playing: false, idleTimer: null, loop: 'off', current: null, loopItem: null, gen: 0 }
+	const session = reuse || { call, conn, group, at: Date.now(), source: null, title: '', queue: [], playing: false, idleTimer: null, loop: 'off', current: null, loopItem: null, gen: 0, rejoins: 0, lastEndAt: 0, manualStop: false, target: null }
+	session.call = call
+	if (conn) session.conn = conn
 	sessions.set(group, session)
 	call.on('stateChange', (_, to) => {
 		log(`state ${group} ${to.status}${to.endReason ? ` endReason=${JSON.stringify(to.endReason)}` : ''}`)
 		if (to.status === CallStatus.Active) armIdle(session)
-		if (to.status === CallStatus.Ended && sessions.get(group)?.call === call) {
+		if (to.status === CallStatus.Ended && sessions.get(group) === session && session.call === call) {
+			const mauLanjut = !session.manualStop && !autoJoinOff.has(group)
+				&& (session.loop !== 'off' || session.queue.length || session.current)
+			if (Date.now() - (session.lastEndAt || 0) > 5 * 60 * 1000) session.rejoins = 0
+			session.lastEndAt = Date.now()
+			if (mauLanjut && (session.rejoins || 0) < 3) {
+				session.rejoins = (session.rejoins || 0) + 1
+				session.gen++
+				if (session.current) session.queue.unshift(makeItem(session.current.query))
+				session.playing = false
+				session.current = null
+				session.source = null
+				session.title = ''
+				log(`rejoin ${group} percobaan=${session.rejoins} antrean=${session.queue.length} loop=${session.loop}`)
+				notify(session, '📻 Voice chat-nya putus di tengah sayang, bot masuk lagi ya, playlist lanjut')
+				setTimeout(async () => {
+					if (sessions.get(group) !== session || session.manualStop) return
+					try {
+						const joined = await joinExisting(session.conn, group, session.target, session)
+						log(`rejoin-ok ${group} joined=${joined.joined} callId=${joined.call.id}`)
+						playNext(session)
+					} catch (err) {
+						log(`rejoin gagal ${group}: ${err?.message || err}`)
+						session.loop = 'off'
+						sessions.delete(group)
+						clearTimeout(session.idleTimer)
+						clearQueue(session).catch(() => {})
+					}
+				}, 3000).unref?.()
+				return
+			}
 			session.loop = 'off'
 			sessions.delete(group)
 			clearTimeout(session.idleTimer)
@@ -222,17 +255,21 @@ function drainPending(session, pending) {
 	for (const query of pending.splice(0)) enqueue(session, query)
 }
 
-async function joinExisting(conn, group, target) {
+async function joinExisting(conn, group, target, reuse) {
 	const calls = getManager(conn)
 	const known = calls.getVoiceChat?.(group)
 	let call = await calls.joinVoiceChat?.(group, { waitMs: known ? 5000 : 0 }).catch(() => null)
 	if (call) {
 		log(`joined-existing ${group} callId=${call.id}`)
-		return { call, session: track(group, call, conn), joined: true }
+		const session = track(group, call, conn, reuse)
+		if (target) session.target = target
+		return { call, session, joined: true }
 	}
 	call = await calls.startVoiceChat([target], { group })
 	log(`start ${group} target=${target} callId=${call.id}`)
-	return { call, session: track(group, call, conn), joined: false }
+	const session = track(group, call, conn, reuse)
+	if (target) session.target = target
+	return { call, session, joined: false }
 }
 
 function getManager(conn) {
@@ -293,6 +330,7 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
 		const session = sessions.get(m.chat)
 		sessions.delete(m.chat)
 		if (session) {
+			session.manualStop = true
 			session.loop = 'off'
 			session.gen++
 			clearTimeout(session.idleTimer)
