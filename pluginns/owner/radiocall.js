@@ -14,6 +14,7 @@ const sessions = global.radiocallSessions || (global.radiocallSessions = new Map
 const autoJoin = global.radiocallAutoJoin || (global.radiocallAutoJoin = new Set())
 const autoJoinOff = global.radiocallAutoJoinOff || (global.radiocallAutoJoinOff = new Set())
 const joining = global.radiocallJoining || (global.radiocallJoining = new Set())
+const starting = global.radiocallStarting || (global.radiocallStarting = new Map())
 const logs = global.radiocallLog || (global.radiocallLog = [])
 
 function log(text) {
@@ -170,6 +171,10 @@ function track(group, call, conn) {
 	return session
 }
 
+function drainPending(session, pending) {
+	for (const query of pending.splice(0)) enqueue(session, query)
+}
+
 async function joinExisting(conn, group, target) {
 	const calls = getManager(conn)
 	const known = calls.getVoiceChat?.(group)
@@ -294,20 +299,31 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
 		if (wasPlaying) return m.reply(`📋 Masuk antrean posisi ${pos} sayang: ${query}\n▶️ Sekarang: ${existing.title || 'lagi disiapkan'}`)
 		return m.reply(`Mencari "${query}"...`)
 	}
+	const pendingStart = starting.get(m.chat)
+	if (pendingStart) {
+		if (!query) return m.reply('📻 Voice chat lagi disiapkan sayang, tunggu sebentar ya')
+		pendingStart.push(query)
+		log(`antre-start ${m.chat} ${query}`)
+		return m.reply(`📋 Masuk antrean posisi ${pendingStart.length + 1} sayang: ${query}\n▶️ Lagu pertama lagi disiapkan`)
+	}
 	autoJoin.add(m.chat)
 	autoJoinOff.delete(m.chat)
 	const target = m.mentionedJid?.[0] || m.sender
 	let prepared
+	const pending = []
+	starting.set(m.chat, pending)
 	try {
 		const known = calls.getVoiceChat?.(m.chat)
 		if (known) {
 			const joined = await joinExisting(conn, m.chat, target)
 			if (!query) {
+				drainPending(joined.session, pending)
 				armIdle(joined.session)
 				return m.reply(joined.joined ? '📻 Bot masuk voice chat yang sudah jalan sayang, request lagu pakai radiocall <judul>' : '📻 Voice chat dimulai sayang, join dari banner voice chat di grup ya')
 			}
 			await m.reply(`Mencari "${query}"...`)
 			enqueue(joined.session, query)
+			drainPending(joined.session, pending)
 			return
 		}
 		if (query) {
@@ -318,15 +334,20 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
 		const session = track(m.chat, call, conn)
 		log(`start ${m.chat} target=${target} callId=${call.id}`)
 		if (!query) {
+			drainPending(session, pending)
 			armIdle(session)
 			return m.reply('📻 Voice chat dimulai sayang, join dari banner voice chat di grup ya')
 		}
 		enqueue(session, query, prepared)
 		prepared = null
+		drainPending(session, pending)
 	} catch (err) {
 		if (prepared?.cleanup) await prepared.cleanup().catch(() => {})
 		log(`start gagal ${err?.message || err}`)
+		if (pending.length) await conn.sendMessage(m.chat, { text: `❌ Antrean ikut gagal sayang: ${pending.join(', ')}` }).catch(() => {})
 		return m.reply(`❌ Radiocall gagal: ${err?.message || err}\nCek ${usedPrefix}${command} log`)
+	} finally {
+		starting.delete(m.chat)
 	}
 }
 
