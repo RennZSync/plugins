@@ -21,7 +21,8 @@ async function audioFromQuery(query) {
 	const result = await ytmp3(query)
 	const url = result?.download?.downloadUrl
 	if (typeof url !== 'string' || !/^https?:\/\//.test(url)) throw new Error('Scraper tidak mengembalikan link unduhan.')
-	log(`audio ${result.backend || '-'} ${result.video?.title || query}`)
+	const dl = result.download || {}
+	log(`audio ${result.backend || '-'} ${dl.codec || '-'} ${dl.bitrateKbps ? dl.bitrateKbps + 'kbps' : '-'} ${dl.sampleRate ? dl.sampleRate + 'Hz' : '-'} ${dl.channels ? dl.channels + 'ch' : '-'} ${result.video?.title || query}`)
 	const res = await axios.get(url, {
 		responseType: 'arraybuffer',
 		timeout: 90000,
@@ -33,7 +34,14 @@ async function audioFromQuery(query) {
 	if (!buffer.length) throw new Error('Link unduhan mengembalikan file kosong.')
 	if (/text\/html|application\/json/.test(type)) throw new Error(`Link unduhan bukan audio (${type}).`)
 	const title = result.download.title || result.video?.title || query
-	return bufferToPcmAudioSource(buffer, result.download.mime || 'audio/mpeg', title)
+	const source = await bufferToPcmAudioSource(buffer, result.download.mime || 'audio/mpeg', title, {
+		codec: result.download.codec,
+		bitrateKbps: result.download.bitrateKbps,
+		sampleRate: result.download.sampleRate,
+		channels: result.download.channels
+	})
+	if (source.audio) log(`pcm ${source.audio.codec} ${source.audio.bitrateKbps}kbps ${source.audio.sampleRate}Hz ${source.audio.channels}ch mean=${source.audio.meanDb}dB gain=${source.audio.gainDb > 0 ? '+' : ''}${source.audio.gainDb}dB`)
+	return source
 }
 
 async function play(m, session, query, prepared) {
