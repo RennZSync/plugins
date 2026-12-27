@@ -6,6 +6,8 @@ const DATA_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '../../
 const DB_FILE = path.join(DATA_DIR, 'jkt48.json')
 const POLL_INTERVAL = 60 * 1000
 const SHOWROOM_API = 'https://www.showroom-live.com/api/live/onlives'
+const IDN_API = 'https://api.idn.app/graphql'
+const IDN_QUERY = 'query SearchLivestream { searchLivestream(query: "", limit: 100) { next_cursor result { slug title image_url view_count status live_at category { name slug } creator { uuid username name avatar } } } }'
 const HEADERS = {
   'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/154.0.0.0 Safari/537.36',
   Accept: 'application/json,text/plain,*/*',
@@ -56,6 +58,7 @@ function normalizeLive(room) {
   const roomKey = String(room?.room_url_key || '').trim()
   if (!roomKey) return null
   return {
+    platform: 'SHOWROOM',
     roomKey,
     liveId: room.live_id || null,
     name: String(room.main_name || room.room_name || room.name || 'Member JKT48').trim(),
@@ -84,6 +87,59 @@ async function fetchShowroomLives() {
   return lives
 }
 
+async function fetchIdnLives() {
+  const response = await fetch(IDN_API, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'User-Agent': HEADERS['User-Agent'] },
+    body: JSON.stringify({ query: IDN_QUERY }),
+    signal: AbortSignal.timeout(15000)
+  })
+  if (!response.ok) throw new Error(`IDN HTTP ${response.status} ${response.statusText}`)
+  const json = await response.json().catch(() => null)
+  const result = json?.data?.searchLivestream?.result
+  if (!Array.isArray(result)) throw new Error('IDN mengembalikan response tidak valid')
+  const seen = new Set()
+  const lives = []
+  for (const item of result) {
+    const username = String(item?.creator?.username || '').toLowerCase()
+    const name = String(item?.creator?.name || '').trim()
+    if (!username.startsWith('jkt48_') && !/\bjkt48\b/i.test(name)) continue
+    const slug = String(item?.slug || '').trim()
+    if (!slug || seen.has(slug)) continue
+    seen.add(slug)
+    const startedMs = Date.parse(item.live_at || '')
+    lives.push({
+      platform: 'IDN',
+      roomKey: username,
+      liveId: slug,
+      name: name || 'Member JKT48',
+      title: String(item.title || '').trim(),
+      viewers: Number(item.view_count || 0),
+      startedAt: Number.isFinite(startedMs) ? Math.floor(startedMs / 1000) : 0,
+      image: String(item.image_url || item.creator?.avatar || '').trim(),
+      url: `https://www.idn.app/${username}/live/${slug}`
+    })
+  }
+  return lives
+}
+
+async function fetchAllLives(platform = '') {
+  const wanted = String(platform || '').toLowerCase()
+  const jobs = []
+  if (!wanted || wanted === 'showroom' || wanted === 'sr') jobs.push(['SHOWROOM', fetchShowroomLives()])
+  if (!wanted || wanted === 'idn') jobs.push(['IDN', fetchIdnLives()])
+  if (!jobs.length) throw new Error('Platform tidak dikenal, pakai idn atau showroom')
+  const settled = await Promise.allSettled(jobs.map(([, job]) => job))
+  const lives = []
+  const errors = []
+  settled.forEach((result, index) => {
+    if (result.status === 'fulfilled') lives.push(...result.value)
+    else errors.push(`${jobs[index][0]}: ${result.reason?.message || result.reason}`)
+  })
+  if (!lives.length && errors.length === jobs.length) throw new Error(errors.join('\n'))
+  return { lives, errors }
+}
+
 function formatDuration(startedAt) {
   if (!startedAt) return '-'
   const startMs = startedAt < 10000000000 ? startedAt * 1000 : startedAt
@@ -100,11 +156,11 @@ function createNotification(live) {
     '╭━━━〔 🔴 JKT48 LIVE 〕━━━╮',
     '',
     `👤 *${live.name}*`,
-    `📺 ${live.title || 'SHOWROOM Live'}`,
+    `📺 ${live.title || `${live.platform} Live`}`,
     `👀 Penonton: ${live.viewers.toLocaleString('id-ID')}`,
     `⏱️ Durasi: ${formatDuration(live.startedAt)}`,
     '',
-    '🔗 *SHOWROOM*',
+    `🔗 *${live.platform}*`,
     live.url,
     '',
     '╰━━━━━━━━━━━━━━━━━━━━╯'
@@ -112,6 +168,7 @@ function createNotification(live) {
 }
 
 function liveIdentity(live) {
+  if (live.platform === 'IDN') return `idn:${live.liveId || live.roomKey}`
   return live.liveId ? `live:${live.liveId}` : `${live.roomKey}:${live.startedAt || 'unknown'}`
 }
 
@@ -122,7 +179,8 @@ async function checkAndNotify() {
     const db = readDatabase()
     const enabledGroups = Object.entries(db.groups).filter(([jid, enabled]) => enabled === true && jid.endsWith('@g.us')).map(([jid]) => jid)
     if (!enabledGroups.length) return
-    const lives = await fetchShowroomLives()
+    const { lives, errors } = await fetchAllLives()
+    for (const error of errors) console.error('[JKT48 POLLING]', error)
     const cutoff = Date.now() - 48 * 60 * 60 * 1000
     for (const [key, value] of Object.entries(db.notified)) {
       if (!value?.notifiedAt || value.notifiedAt < cutoff) delete db.notified[key]
@@ -150,7 +208,7 @@ async function checkAndNotify() {
         }
       }
       if (sent > 0) {
-        db.notified[identity] = { roomKey: live.roomKey, name: live.name, startedAt: live.startedAt, notifiedAt: Date.now() }
+        db.notified[identity] = { platform: live.platform, roomKey: live.roomKey, name: live.name, startedAt: live.startedAt, notifiedAt: Date.now() }
         changed = true
       }
     }
@@ -184,7 +242,7 @@ const handler = async (m, { conn, command, args, usedPrefix, isAdmin, isOwner, i
     db.groups[m.chat] = true
     writeDatabase(db)
     checkAndNotify().catch(() => {})
-    return m.reply('╭━━━〔 🌸 JKT48 NOTIFIER 〕━━━╮\n\n✅ *Berhasil diaktifkan!*\n\nBot akan memantau SHOWROOM JKT48\nsecara otomatis setiap 60 detik.\n\n🔴 Jika member mulai live,\nnotifikasi akan dikirim otomatis.\n\n╰━━━━━━━━━━━━━━━━━━━━╯')
+    return m.reply('╭━━━〔 🌸 JKT48 NOTIFIER 〕━━━╮\n\n✅ *Berhasil diaktifkan!*\n\nBot akan memantau SHOWROOM + IDN Live JKT48\nsecara otomatis setiap 60 detik.\n\n🔴 Jika member mulai live,\nnotifikasi akan dikirim otomatis.\n\n╰━━━━━━━━━━━━━━━━━━━━╯')
   }
   if (action === 'off') {
     if (db.groups[m.chat] !== true) return m.reply('⚠️ JKT48 Notifier belum aktif di grup ini.')
@@ -198,19 +256,22 @@ const handler = async (m, { conn, command, args, usedPrefix, isAdmin, isOwner, i
   }
   if (['cek', 'check', 'live'].includes(action)) {
     try {
-      const lives = await fetchShowroomLives()
-      if (!lives.length) return m.reply('╭━━━〔 🔴 JKT48 LIVE 〕━━━╮\n\n😴 Saat ini tidak ditemukan\n*member JKT48 yang sedang live*\ndi SHOWROOM.\n\n╰━━━━━━━━━━━━━━━━━━━━╯')
+      const platform = String(args?.[1] || '').toLowerCase()
+      const { lives, errors } = await fetchAllLives(platform)
+      if (!lives.length) return m.reply(`╭━━━〔 🔴 JKT48 LIVE 〕━━━╮\n\n😴 Saat ini tidak ditemukan\n*member JKT48 yang sedang live*${platform ? ` di ${platform.toUpperCase()}` : ' di SHOWROOM / IDN Live'}.${errors.length ? `\n\n⚠️ ${errors.join('\n⚠️ ')}` : ''}\n\n╰━━━━━━━━━━━━━━━━━━━━╯`)
       const text = ['╭━━━〔 🔴 JKT48 LIVE 〕━━━╮', '']
       for (const live of lives) {
-        text.push(`👤 *${live.name}*`, `📺 ${live.title || 'SHOWROOM Live'}`, `👀 ${live.viewers.toLocaleString('id-ID')} penonton`, `⏱️ ${formatDuration(live.startedAt)}`, `🔗 ${live.url}`, '')
+        text.push(`👤 *${live.name}* (${live.platform})`, `📺 ${live.title || `${live.platform} Live`}`, `👀 ${live.viewers.toLocaleString('id-ID')} penonton`, `⏱️ ${formatDuration(live.startedAt)}`, `🔗 ${live.url}`, '')
       }
-      text.push(`📡 Total live: *${lives.length}*`, '', '╰━━━━━━━━━━━━━━━━━━━━╯')
+      text.push(`📡 Total live: *${lives.length}*`)
+      if (errors.length) text.push(`⚠️ ${errors.join('\n⚠️ ')}`)
+      text.push('', '╰━━━━━━━━━━━━━━━━━━━━╯')
       return m.reply(text.join('\n'))
     } catch (error) {
-      return m.reply(`❌ Gagal mengecek SHOWROOM.\n\n${error?.message || error}`)
+      return m.reply(`❌ Gagal mengecek live JKT48.\n\n${error?.message || error}`)
     }
   }
-  return m.reply(`╭━━━〔 🌸 JKT48 NOTIFIER 〕━━━╮\n\n• ${usedPrefix + command} on\n• ${usedPrefix + command} off\n• ${usedPrefix + command} status\n• ${usedPrefix + command} cek\n\n🔴 Auto notifikasi live SHOWROOM JKT48\n⏱️ Polling setiap 60 detik\n🛡️ Anti duplicate notification\n\n╰━━━━━━━━━━━━━━━━━━━━╯`)
+  return m.reply(`╭━━━〔 🌸 JKT48 NOTIFIER 〕━━━╮\n\n• ${usedPrefix + command} on\n• ${usedPrefix + command} off\n• ${usedPrefix + command} status\n• ${usedPrefix + command} cek\n• ${usedPrefix + command} cek idn\n• ${usedPrefix + command} cek showroom\n\n🔴 Auto notifikasi live SHOWROOM + IDN Live JKT48\n⏱️ Polling setiap 60 detik\n🛡️ Anti duplicate notification\n\n╰━━━━━━━━━━━━━━━━━━━━╯`)
 }
 
 handler.help = ['jkt48 on', 'jkt48 off', 'jkt48 status', 'jkt48 cek']
