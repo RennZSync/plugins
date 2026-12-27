@@ -1,14 +1,23 @@
 import crypto from 'crypto'
 import https from 'https'
-import { spawn } from 'child_process'
+import {
+  spawn
+} from 'child_process'
 import JSZip from 'jszip'
 import ffmpeg from 'fluent-ffmpeg'
-import { promises as fsp } from 'fs'
+import {
+  promises as fsp
+} from 'fs'
 import os from 'os'
 import path from 'path'
-import { proto, downloadContentFromMessage } from 'baileys'
+import {
+  proto,
+  downloadContentFromMessage
+} from 'baileys'
 import store from '../../lib/store/store.js'
-import { writeExif } from '../../lib/core/exif.js'
+import {
+  writeExif
+} from '../../lib/core/exif.js'
 
 const MAX_STICKER_BYTES = 1024 * 1024
 const STICKER_VIDEO_MAX_SECONDS = 10
@@ -815,7 +824,7 @@ function detectMedia(q) {
 const AUDIO_STICKER_CMD = /^(audiosticker|stickeraudio|stikeraudio|stikaudio)$/i
 const AUDIO_STICKER_BODY_CMD = /^\S?(audiosticker|stickeraudio|stikeraudio|stikaudio)\b/i
 const AUDIO_STICKER_IMAGE = './media/audiostc.jpg'
-const AUDIO_SESSION_SECONDS = 99
+const AUDIO_SESSION_SECONDS = 99999
 const MEDIA_KEY_DOMAIN_E2EE = 1
 const AUDIO_STICKER_EXPERIENCE_ID = 13001
 
