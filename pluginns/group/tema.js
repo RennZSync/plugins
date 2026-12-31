@@ -2,7 +2,7 @@ import crypto from 'crypto'
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
-import { downloadContentFromMessage } from 'baileys'
+import { downloadContentFromMessage } from '@rennzsync/baileys'
 
 const COLOR_PRESETS = {
 pink:'ff69b4',biru:'1e90ff',ungu:'9b59b6',hitam:'121212',hijau:'2ecc71',merah:'e74c3c',kuning:'f1c40f',oren:'e67e22',putih:'f5f6fa',
